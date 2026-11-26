@@ -1,5 +1,5 @@
 
-"""Send telemetry to Azure IoT Hub with a persistent local SQLite queue."""
+"""Send simulated telemetry to Azure IoT Hub with a persistent SQLite queue."""
 
 import json
 import logging
@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from azure.iot.device import IoTHubDeviceClient, Message
+
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -78,7 +79,11 @@ def queued_count(connection):
 
 
 def send_pending(client, connection, batch_size=SEND_BATCH_SIZE):
-    """Send queued measurements oldest-first, retaining failed messages."""
+    """Send queued measurements oldest-first.
+
+    Returns (number_sent, connection_failed).
+    Failed messages remain in the local queue.
+    """
     rows = connection.execute(
         """
         SELECT id, payload
@@ -97,27 +102,40 @@ def send_pending(client, connection, batch_size=SEND_BATCH_SIZE):
             message.content_type = "application/json"
             message.content_encoding = "utf-8"
             client.send_message(message)
+
         except Exception:
             log.warning(
                 "Could not send queued measurement id=%s; keeping it.",
                 row_id,
                 exc_info=True,
             )
-            # Stop this batch; retry later rather than rapidly retrying.
-            break
-        else:
-            connection.execute(
-                "DELETE FROM telemetry_queue WHERE id = ?",
-                (row_id,),
-            )
-            connection.commit()
-            sent += 1
+            return sent, True
 
-    return sent
+        connection.execute(
+            "DELETE FROM telemetry_queue WHERE id = ?",
+            (row_id,),
+        )
+        connection.commit()
+        sent += 1
+
+    return sent, False
+
+
+def close_client(client):
+    """Close the IoT Hub client safely."""
+    if client is not None:
+        try:
+            client.shutdown()
+        except Exception:
+            log.warning(
+                "Error shutting down IoT Hub client.",
+                exc_info=True,
+            )
 
 
 def main():
     connection_string = os.getenv("IOTHUB_DEVICE_CONNECTION_STRING")
+
     if not connection_string:
         raise SystemExit(
             "Set IOTHUB_DEVICE_CONNECTION_STRING before running."
@@ -125,99 +143,102 @@ def main():
 
     device_id = os.getenv("DEVICE_ID", "raspberrypi-01")
     interval = max(5, int(os.getenv("SAMPLE_INTERVAL_SECONDS", "60")))
+
     retry_delay = RETRY_BASE_SECONDS
     client = None
 
     # Open the durable queue even if Azure is initially unavailable.
-    with open_queue() as queue:
-        try:
-            try:
-                client = IoTHubDeviceClient.create_from_connection_string(
-                    connection_string
-                )
-                client.connect()
-                log.info(
-                    "Connected as %s; sampling every %s seconds.",
-                    device_id,
-                    interval,
-                )
-            except Exception:
-                log.warning(
-                    "Initial IoT Hub connection failed; data will be queued.",
-                    exc_info=True,
-                )
+    queue = open_queue()
 
-            while True:
-                temperature, humidity = read_sensor()
+    try:
+        while True:
+            temperature, humidity = read_sensor()
 
-                payload = {
-                    "device_id": device_id,
-                    "temperature_c": temperature,
-                    "humidity_percent": humidity,
-                    "measured_at": datetime.now(timezone.utc).isoformat(),
-                }
+            payload = {
+                "device_id": device_id,
+                "temperature_c": temperature,
+                "humidity_percent": humidity,
+                "measured_at": datetime.now(timezone.utc).isoformat(),
+            }
 
-                # Always save locally first.
-                enqueue_measurement(queue, payload)
-                log.info(
-                    "Measurement queued: temperature=%s C, humidity=%s %%, "
-                    "queue_size=%s",
-                    temperature,
-                    humidity,
-                    queued_count(queue),
-                )
+            # Always save locally before attempting transmission.
+            enqueue_measurement(queue, payload)
 
-                if client is None:
-                    try:
-                        client = (
-                            IoTHubDeviceClient.create_from_connection_string(
-                                connection_string
-                            )
-                        )
-                        client.connect()
-                        log.info("IoT Hub connection established.")
-                        retry_delay = RETRY_BASE_SECONDS
-                    except Exception:
-                        log.warning(
-                            "IoT Hub unavailable; measurements remain queued."
-                        )
-                        time.sleep(retry_delay)
-                        retry_delay = min(
-                            retry_delay * 2, RETRY_MAX_SECONDS
-                        )
-                        continue
+            log.info(
+                "Measurement queued: temperature=%s C, humidity=%s %%, "
+                "queue_size=%s",
+                temperature,
+                humidity,
+                queued_count(queue),
+            )
 
-                sent = send_pending(client, queue)
-
-                if sent:
-                    log.info(
-                        "Sent %s measurement(s); remaining=%s",
-                        sent,
-                        queued_count(queue),
-                    )
-                    retry_delay = RETRY_BASE_SECONDS
-
-                if queued_count(queue):
-                    # Keep collecting while retrying with increasing delays.
-                    time.sleep(retry_delay)
-                    retry_delay = min(
-                        retry_delay * 2, RETRY_MAX_SECONDS
-                    )
-                else:
-                    time.sleep(interval)
-                    retry_delay = RETRY_BASE_SECONDS
-
-        except KeyboardInterrupt:
-            log.info("Stopped by user.")
-        finally:
-            if client is not None:
+            # Connect or reconnect to Azure IoT Hub.
+            if client is None:
                 try:
-                    client.shutdown()
+                    client = IoTHubDeviceClient.create_from_connection_string(
+                        connection_string
+                    )
+                    client.connect()
+
+                    log.info(
+                        "Connected as %s; sampling every %s seconds.",
+                        device_id,
+                        interval,
+                    )
+                    retry_delay = RETRY_BASE_SECONDS
+
                 except Exception:
                     log.warning(
-                        "Error shutting down IoT Hub client.",
+                        "IoT Hub connection failed; data remains queued.",
                         exc_info=True,
                     )
+                    close_client(client)
+                    client = None
+
+                    time.sleep(retry_delay)
+                    retry_delay = min(
+                        retry_delay * 2,
+                        RETRY_MAX_SECONDS,
+                    )
+                    continue
+
+            # Send stored measurements.
+            sent, connection_failed = send_pending(client, queue)
+
+            if connection_failed:
+                log.warning(
+                    "IoT Hub connection lost. Will reconnect."
+                )
+                close_client(client)
+                client = None
+
+                retry_delay = min(
+                    retry_delay * 2,
+                    RETRY_MAX_SECONDS,
+                )
+                time.sleep(retry_delay)
+                continue
+
+            if sent:
+                log.info(
+                    "Sent %s measurement(s); remaining=%s",
+                    sent,
+                    queued_count(queue),
+                )
+                retry_delay = RETRY_BASE_SECONDS
+
+            if queued_count(queue):
+                time.sleep(retry_delay)
+            else:
+                time.sleep(interval)
+                retry_delay = RETRY_BASE_SECONDS
+
+    except KeyboardInterrupt:
+        log.info("Stopped by user.")
+
+    finally:
+        close_client(client)
+        queue.close()
 
 
 if __name__ == "__main__":
