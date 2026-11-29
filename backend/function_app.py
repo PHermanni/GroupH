@@ -1,4 +1,4 @@
-"""Azure Functions Python v2: persist IoT Hub telemetry to Azure SQL."""
+"""Azure Functions Python v2: persist IoT Hub telemetry to SQL and Blob."""
 import json
 import logging
 import os
@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 
 import azure.functions as func
 import pyodbc
+from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient
 
 app = func.FunctionApp()
 
@@ -43,6 +45,7 @@ def persist_telemetry(event: func.EventHubEvent):
         logging.exception("Ignoring invalid telemetry payload: %s", exc)
         return
 
+    # Save telemetry to Azure SQL
     connection_string = os.getenv("SQL_CONNECTION_STRING")
     if not connection_string:
         raise RuntimeError("SQL_CONNECTION_STRING application setting is missing.")
@@ -62,4 +65,31 @@ def persist_telemetry(event: func.EventHubEvent):
             device_id, temperature, humidity, measured_at, device_id,
         )
         connection.commit()
-    logging.info("Stored telemetry for device %s", device_id)
+    logging.info("Stored telemetry in SQL for device %s", device_id)
+
+    # Archive telemetry in Azure Blob Storage
+    blob_service = BlobServiceClient(
+        account_url="https://rgiotmonitorad18.blob.core.windows.net",
+        credential=DefaultAzureCredential(),
+    )
+    container_client = blob_service.get_container_client("telemetry-archive")
+
+    archive_data = {
+        "device_id": device_id,
+        "temperature_c": temperature,
+        "humidity_percent": humidity,
+        "measured_at": measured_at.isoformat() + "Z",
+    }
+
+    date_path = measured_at.strftime("%Y/%m/%d")
+    blob_name = (
+        f"{date_path}/{device_id}/"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f')}.json"
+    )
+
+    container_client.upload_blob(
+        name=blob_name,
+        data=json.dumps(archive_data),
+        overwrite=False,
+    )
+    logging.info("Archived telemetry in Blob Storage: %s", blob_name)
