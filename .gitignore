@@ -28,3 +28,6 @@ device/data/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Azure local configuration
+web/.azure/
