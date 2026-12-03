@@ -4,6 +4,7 @@ import sqlite3
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from flask import Flask, abort, flash, redirect, render_template_string, request, url_for
 
@@ -12,6 +13,7 @@ app.secret_key = os.getenv("SECRET_KEY", "local-only-change-me")
 DEVICE_ID = os.getenv("DEVICE_ID", "raspberrypi-01")
 SQL_CONNECTION_STRING = os.getenv("SQL_CONNECTION_STRING", "").strip()
 DB_PATH = Path(__file__).with_name("iotmonitor.db")
+FINLAND_TZ = ZoneInfo("Europe/Helsinki")
 
 HTML = r"""
 <!doctype html>
@@ -51,7 +53,7 @@ table{width:100%;border-collapse:collapse;margin-top:10px}th,td{text-align:left;
 <button type="submit">Tallenna asetukset</button></form>
 <p class="muted">Asetukset tallentuvat tietokantaan. Mittausväli ei vielä päivity automaattisesti käynnissä olevaan Raspberry Pi -ohjelmaan.</p></section>
 </div>
-<section style="margin-top:14px"><h2>Viimeisimmät mittaukset</h2><div class="tablewrap"><table><thead><tr><th>Aika (UTC)</th><th>Lämpötila</th><th>Kosteus</th><th>Lähde</th></tr></thead><tbody>
+<section style="margin-top:14px"><h2>Viimeisimmät mittaukset</h2><div class="tablewrap"><table><thead><tr><th>Aika (Suomen aika)</th><th>Lämpötila</th><th>Kosteus</th><th>Lähde</th></tr></thead><tbody>
 {% for m in measurements %}<tr><td>{{ m.measured_at }}</td><td>{{ m.temperature if m.temperature is not none else '—' }}{% if m.temperature is not none %} °C{% endif %}</td><td>{{ m.humidity if m.humidity is not none else '—' }}{% if m.humidity is not none %} %{% endif %}</td><td>{{ m.source }}</td></tr>{% else %}<tr><td colspan="4">Mittauksia ei vielä ole.</td></tr>{% endfor %}
 </tbody></table></div></section>
 <div class="footer muted">Kehitysversion käyttöliittymä. Ota alustan kirjautuminen käyttöön ennen internet-julkaisua.</div>
@@ -120,6 +122,21 @@ def get_device():
         return {"device_id": row["DeviceId"], "name": row["Name"], "interval": row["SamplingIntervalSeconds"], "retention": row["RetentionDays"]}
 
 
+def format_finland_time(value):
+    """Format a UTC database timestamp as Finnish local time, without fractions."""
+    if value is None:
+        return ""
+
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+
+    # SQL datetime2 values and stored ISO strings are naive but represent UTC.
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(FINLAND_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def get_measurements(limit=100):
     if SQL_CONNECTION_STRING:
         import pyodbc
@@ -133,7 +150,15 @@ def get_measurements(limit=100):
             rows = con.execute(
                 """SELECT TemperatureC, HumidityPercent, MeasuredAt, Source FROM Measurements
                    WHERE DeviceId=? ORDER BY MeasuredAt DESC LIMIT ?""", (DEVICE_ID, limit)).fetchall()
-    return [{"temperature": row[0], "humidity": row[1], "measured_at": str(row[2]), "source": row[3]} for row in rows]
+    return [
+        {
+            "temperature": row[0],
+            "humidity": row[1],
+            "measured_at": format_finland_time(row[2]),
+            "source": row[3],
+        }
+        for row in rows
+    ]
 
 
 def insert_measurement(temperature, humidity, source):
